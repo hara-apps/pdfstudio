@@ -568,6 +568,11 @@ button.sm{padding:6px 9px; min-height:32px; font-size:13px}
       <div id="cmpWhich" class="foot" style="padding:6px 0 0"></div>
     </div>
     <div id="cmpSum" hidden></div>
+    <div id="cmpReport" hidden>
+      <button id="bCmpSave" class="sm"></button>
+      <button id="bCmpChat" class="sm"></button>
+      <div id="cmpReportHint" class="foot"></div>
+    </div>
     <div id="cmpNav" hidden>
       <button id="bCmpPrev" class="sm"></button>
       <span id="cmpPage" style="font-size:12.5px; color:var(--dim)"></span>
@@ -926,6 +931,9 @@ const T = {
        ГРАНИЦА - ПЕРВОЙ СТРОКОЙ, ДО ВЫБОРА ФАЙЛА. Мерка здесь СЛОВА, и человек, который
        ждал сверки печатей, должен узнать об этом ДО ожидания, а не из пустого результата.
        СВОДКА СОБРАНА ИЗ ЧИСЕЛ ВОРКЕРА: ни одной фразы здесь не придумывает модель. */
+    cmpSave: 'Скачать отчёт PDF', cmpChat: 'Отчёт PDF в личку',
+    cmpReportHint: 'В отчёте есть фрагменты документов. Выбери один способ получения. После этого сессия завершится.',
+    cmpUncertain: 'Подтверждения нет. Проверь личку в боте перед повтором.',
     cmpTtl: 'Сравнить версии',
     cmpWhat: 'Сравниваю ПО СЛОВАМ, весь текст целиком: сдвинутый абзац правкой не считается. '
            + 'Оформление (кегль, шрифт, отступы), картинки и печати эта мерка не видит - для '
@@ -1229,6 +1237,9 @@ const T = {
     signWait: 'The bot has not answered yet - saved signatures did not arrive.',
     signPlaced: 'Signature placed.',
     signBad: 'Could not open the image - PNG or JPEG is needed.',
+    cmpSave: 'Download PDF report', cmpChat: 'PDF report in private chat',
+    cmpReportHint: 'The report in Russian contains excerpts. Choose one delivery method. This will close the session.',
+    cmpUncertain: 'No confirmation. Check your private chat with the bot before trying again.',
     cmpTtl: 'Compare versions',
     cmpWhat: 'Compared BY WORDS, across the whole text: a paragraph that merely shifted is '
            + 'not a change. Formatting (size, font, spacing), images and stamps are invisible '
@@ -1338,7 +1349,7 @@ const T = {
   },
 }[LANG];
 
-const VERSION = 'f6961434023e';
+const VERSION = '02a6a3f80325';
 /* АДРЕСА - ПАРАМЕТРОМ ССЫЛКИ СИЛЬНЕЕ ЗАШИТОГО ПРИ ВЫКЛАДКЕ. Причина записана в
    publish_static.page_url и стоила полдня: `https://rtc.harma.cc` подставляется В МОМЕНТ ДЕПЛОЯ, и
    если Worker тогда не был в реестре, страница остаётся без адреса НАВСЕГДА. Ссылку же
@@ -2104,12 +2115,16 @@ async function apply(extra) {
 /* ── отдача ────────────────────────────────────────────────────────────────────── */
 async function save() {
   if (!(await apply(null))) return;
+  downloadResult(NAME || 'document.pdf');
+}
+
+function downloadResult(filename) {
   /* СКАЧИВАНИЕ ИДЁТ ССЫЛКОЙ, А НЕ fetch+blob: стомегабайтный ответ, собранный в память
      вкладки, на телефоне её и роняет. Билет поэтому едет в query - к ссылке, которую
      открывает сам браузер, заголовок не прицепить ничем. */
   const a = document.createElement('a');
   a.href = u('/pdf/result');
-  a.download = NAME || 'document.pdf';
+  a.download = filename;
   document.body.appendChild(a); a.click(); a.remove();
   /* СЕССИЯ ЗАКРЫВАЕТСЯ НА ТОЙ СТОРОНЕ, СРАЗУ ПОСЛЕ ОТДАЧИ. Здесь мы только говорим об
      этом человеку: держать кнопку «Скачать» живой над снесённой сессией значило бы
@@ -2117,14 +2132,18 @@ async function save() {
   setTimeout(() => { say(T.gone); $('bar').hidden = true; }, 1200);
 }
 
-async function toChat() {
-  if (!INIT) { say(T.noSign, 'bad'); return; }
-  if (!(await apply(null))) return;
-  const r = await req(API + '/signal', {
+function signalPdf() {
+  return req(API + '/signal', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(Object.assign({ kind: 'pdf', sid: SID },
                                        BFP ? { bot: BFP } : {})),
   });
+}
+
+async function toChat() {
+  if (!INIT) { say(T.noSign, 'bad'); return; }
+  if (!(await apply(null))) return;
+  const r = await signalPdf();
   if (r.status !== 200) { say('не отправилось: HTTP ' + r.status, 'bad'); return; }
   say(T.sentChat, 'ok');
   $('bar').hidden = true;
@@ -3022,6 +3041,57 @@ const cmpSay = (t, cls) => {
   e.style.color = cls === 'bad' ? 'var(--bad)' : 'var(--dim)';
 };
 
+function cmpResetResult() {
+  CMP.res = null;
+  for (const id of ['cmpSum', 'cmpNav', 'cmpWrap', 'cmpLeg', 'cmpReport']) $(id).hidden = true;
+  for (const id of ['cmpList', 'cmpGone', 'cmpMoved']) $(id).textContent = '';
+}
+
+async function cmpRun(fn) {
+  if (CMP.busy || CMP.finished) return;
+  const session = CMP;
+  const controls = ['bCmpCancel', 'bCmpMode', 'bCmpPick', 'bCmpGo', 'bCmpChat', 'bCmpSave'];
+  session.busy = true;
+  controls.forEach(id => { $(id).disabled = true; });
+  try { await fn(); }
+  catch (_) { cmpSay(T.cmpFail, 'bad'); }
+  finally {
+    session.busy = false;
+    controls.forEach(id => { $(id).disabled = false; });
+  }
+}
+
+async function cmpExport(chat) {
+  const view = CMP.res;
+  if (!view || !/^[0-9a-f]{64}$/.test(view.comparison_id) || !CMP.sent || CMP.finished) return;
+  if (chat && !INIT) { cmpSay(T.noSign, 'bad'); return; }
+  cmpSay(T.working);
+  const arg = { op: 'compare', mode: view.mode, report: view.comparison_id };
+  if (view.source === 'ocr') arg.ocr = '1';
+  const ok = await apply(arg);
+  if (!ok || !LAST_RES || LAST_RES.report_saved !== true ||
+      LAST_RES.comparison_id !== view.comparison_id || CMP.res !== view) {
+    const why = ok ? T.cmpFail : ($('say').textContent || T.cmpFail);
+    cmpResetResult();
+    cmpSay(why, 'bad');
+    return;
+  }
+  // После запроса доставки не повторяем сигнал при потере подтверждения.
+  CMP.finished = true;
+  $('cmpReport').hidden = true;
+  $('bar').hidden = true;
+  cmpClose();
+  if (!chat) {
+    downloadResult('comparison.pdf');
+    return;
+  }
+  try {
+    const r = await signalPdf();
+    if (r.status === 200) { say(T.sentChat, 'ok'); return; }
+  } catch (_) { /* подтверждение могло потеряться */ }
+  say(T.cmpUncertain, 'bad');
+}
+
 function cmpClose() {
   $('cmp').classList.remove('on');
   $('cmpBar').hidden = true;
@@ -3038,6 +3108,11 @@ async function cmpOpen() {
   $('bCmpPick').textContent = T.cmpPick;
   $('bCmpCancel').textContent = T.cmpCancel;
   $('bCmpGo').textContent = T.cmpGo;
+  $('bCmpSave').textContent = T.cmpSave;
+  $('bCmpChat').textContent = T.cmpChat;
+  $('bCmpChat').hidden = !INIT;
+  $('cmpReportHint').textContent = T.cmpReportHint;
+  $('cmpReport').hidden = true;
   $('bCmpPrev').textContent = '‹';
   $('bCmpNext').textContent = '›';
   $('cmpWhich').textContent = T.cmpNoFile;
@@ -3057,9 +3132,7 @@ function cmpMode(flip) {
   if (flip) CMP.mode = (CMP.mode === 'words') ? 'pixels' : 'words';
   $('bCmpMode').textContent = (CMP.mode === 'words') ? T.cmpModeWords : T.cmpModePixels;
   if (flip) {
-    CMP.res = null;
-    for (const id of ['cmpSum', 'cmpNav', 'cmpWrap', 'cmpLeg']) $(id).hidden = true;
-    for (const id of ['cmpList', 'cmpGone', 'cmpMoved']) $(id).innerHTML = '';
+    cmpResetResult();
     cmpSay(T.cmpModeSay);
   }
 }
@@ -3067,7 +3140,7 @@ function cmpMode(flip) {
 async function cmpPick(f) {
   if (!f) return;
   CMP.file = f;
-  CMP.res = null;
+  cmpResetResult();
   CMP.sent = false;
   $('cmpWhich').textContent = T.cmpWhich(f.name || '?');
   cmpSay(T.working);
@@ -3094,6 +3167,7 @@ async function cmpPick(f) {
 }
 
 async function cmpGo() {
+  cmpResetResult();
   const off = whyOff();
   if (off) { cmpSay(off, 'bad'); return; }
   if (!CMP.sent) { cmpSay(T.cmpNeedFile, 'bad'); return; }
@@ -3123,6 +3197,7 @@ async function cmpGo() {
   if (!CMP.res) { cmpSay(T.cmpFail, 'bad'); return; }
   CMP.page = 0;
   await cmpPaint();
+  $('cmpReport').hidden = !/^[0-9a-f]{64}$/.test(CMP.res.comparison_id || '');
 }
 
 async function cmpPaint() {
@@ -3204,12 +3279,12 @@ function cmpPaintLists(r) {
       d.textContent = T.cmpPageNo(e.page) + ' ';
       if (e.kind === 'replace' && e.was) {
         const a = document.createElement('span');
-        a.className = 'cmpWas'; a.textContent = e.was;
+        a.className = 'cmpWas'; a.textContent = e.was_line || e.was;
         d.appendChild(a);
         d.appendChild(document.createTextNode(' → '));
       }
       const b = document.createElement('span');
-      b.className = 'cmpNow'; b.textContent = e.now;
+      b.className = 'cmpNow'; b.textContent = (e.was && e.now_line) || e.now;
       d.appendChild(b);
       if (e.stayed) d.appendChild(document.createTextNode(' ' + T.cmpStayed(e.from_page)));
       /* ПО ПРАВКЕ МОЖНО ПЕРЕЙТИ НА ЕЁ СТРАНИЦУ: список и лист - одно и то же, и искать
@@ -3968,10 +4043,12 @@ function texts() {
     e.target.value = '';
     if (!f) return;
     if (MRG_WAIT) { MRG_WAIT = false; mrgGo(f); return; }
-    cmpPick(f);
+    cmpRun(() => cmpPick(f));
   };
   $('bCmpMode').onclick = () => cmpMode(true);
-  $('bCmpGo').onclick = cmpGo;
+  $('bCmpGo').onclick = () => cmpRun(cmpGo);
+  $('bCmpSave').onclick = () => cmpRun(() => cmpExport(false));
+  $('bCmpChat').onclick = () => cmpRun(() => cmpExport(true));
   $('bCmpPrev').onclick = () => { CMP.page -= 1; cmpPaintPage(); };
   $('bCmpNext').onclick = () => { CMP.page += 1; cmpPaintPage(); };
   /* ПРАВКА ТЕКСТА. Листание ПЕРЕСПРАШИВАЕТ СТРОКИ, а не только перерисовывает холст:
